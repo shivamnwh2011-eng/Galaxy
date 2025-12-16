@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="theme-color" content="#000000">
+    <title>Galaxy App</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; touch-action: none; }
+        /* Smaller video preview for mobile corner */
+        video { position: absolute; top: 0; left: 0; width: 100px; height: 133px; z-index: 10; transform: scaleX(-1); border-radius: 0 0 10px 0; opacity: 0.7; }
+        #instructions {
+            position: absolute; bottom: 30px; width: 100%; text-align: center;
+            color: rgba(255, 255, 255, 0.8); font-family: sans-serif; font-size: 14px;
+            pointer-events: none; z-index: 20; text-shadow: 0 1px 3px #000;
+        }
+    </style>
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "@mediapipe/tasks-vision": "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0/+esm"
+            }
+        }
+    </script>
+</head>
+<body>
+    <div id="instructions">
+        <p id="status">Starting Camera...</p>
+    </div>
+    <video id="webcam" autoplay playsinline muted></video>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
+
+        // --- 1. PERFORMANCE OPTIMIZED SCENE ---
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 100);
+        camera.position.z = 4;
+        camera.position.y = 1; 
+
+        const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance" });
+        // Limit pixel ratio to save battery on high-res phones
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.body.appendChild(renderer.domElement);
+
+        // --- 2. LIGHTWEIGHT GALAXY (Fewer Particles) ---
+        const parameters = {
+            count: 3000, // Reduced from 10k for Mobile Speed
+            size: 0.03,
+            radius: 4,
+            branches: 3,
+            spin: 1,
+            randomness: 0.5,
+            insideColor: '#ff6030',
+            outsideColor: '#1b3984'
+        };
+
+        let geometry = null;
+        let material = null;
+        let points = null;
+
+        const generateGalaxy = () => {
+            geometry = new THREE.BufferGeometry();
+            const positions = new Float32Array(parameters.count * 3);
+            const colors = new Float32Array(parameters.count * 3);
+            const colorInside = new THREE.Color(parameters.insideColor);
+            const colorOutside = new THREE.Color(parameters.outsideColor);
+
+            for (let i = 0; i < parameters.count; i++) {
+                const i3 = i * 3;
+                const radius = Math.random() * parameters.radius;
+                const spinAngle = radius * parameters.spin;
+                const branchAngle = (i % parameters.branches) / parameters.branches * Math.PI * 2;
+                
+                // Simplified randomness for speed
+                const randomX = (Math.random() - 0.5) * parameters.randomness * radius;
+                const randomY = (Math.random() - 0.5) * parameters.randomness * radius;
+                const randomZ = (Math.random() - 0.5) * parameters.randomness * radius;
+
+                positions[i3] = Math.cos(branchAngle + spinAngle) * radius + randomX;
+                positions[i3 + 1] = randomY;
+                positions[i3 + 2] = Math.sin(branchAngle + spinAngle) * radius + randomZ;
+
+                const mixedColor = colorInside.clone().lerp(colorOutside, radius / parameters.radius);
+                colors[i3] = mixedColor.r;
+                colors[i3+1] = mixedColor.g;
+                colors[i3+2] = mixedColor.b;
+            }
+            geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+            material = new THREE.PointsMaterial({
+                size: parameters.size,
+                sizeAttenuation: true,
+                depthWrite: false,
+                blending: THREE.AdditiveBlending,
+                vertexColors: true
+            });
+            points = new THREE.Points(geometry, material);
+            scene.add(points);
+        };
+        generateGalaxy();
+
+        // --- 3. MOBILE TRACKING SETUP ---
+        const video = document.getElementById('webcam');
+        const statusText = document.getElementById('status');
+        let handLandmarker = undefined;
+
+        async function init() {
+            const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0/wasm");
+            handLandmarker = await HandLandmarker.createFromOptions(vision, {
+                baseOptions: {
+                    modelAssetPath: `https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task`,
+                    delegate: "GPU"
+                },
+                runningMode: "VIDEO",
+                numHands: 1
+            });
+            
+            // Mobile cameras require explicit constraints
+            const constraints = { video: { facingMode: "user", width: { ideal: 320 }, height: { ideal: 240 } } };
+            
+            navigator.mediaDevices.getUserMedia(constraints).then((stream) => {
+                video.srcObject = stream;
+                video.addEventListener("loadeddata", predictWebcam);
+                statusText.innerText = "Active: Point camera at hand";
+                setTimeout(() => statusText.style.opacity = '0', 3000);
+            });
+        }
+
+        let targetZoom = 4;
+        let lastVideoTime = -1;
+
+        async function predictWebcam() {
+            let startTimeMs = performance.now();
+            if (lastVideoTime !== video.currentTime) {
+                lastVideoTime = video.currentTime;
+                const result = handLandmarker.detectForVideo(video, startTimeMs);
+                
+                if (result.landmarks && result.landmarks.length > 0) {
+                    const hand = result.landmarks[0];
+                    
+                    // Simple tilt control (Wrist X position)
+                    const xPos = hand[0].x; 
+                    points.rotation.y += (0.5 - xPos) * 0.15; // Faster rotation sensitivity for mobile
+                    points.rotation.x += (hand[0].y - 0.5) * 0.10;
+
+                    // Pinch Zoom
+                    const dist = Math.hypot(hand[4].x - hand[8].x, hand[4].y - hand[8].y);
+                    if (dist < 0.06) targetZoom = 6;
+                    else targetZoom = 2; 
+                }
+            }
+            window.requestAnimationFrame(predictWebcam);
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            camera.position.z += (targetZoom - camera.position.z) * 0.1;
+            renderer.render(scene, camera);
+        }
+
+        init();
+        animate();
+    </script>
+</body>
+</html>
